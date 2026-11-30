@@ -34,6 +34,8 @@ class Thumbnail:
         """Download an image, retrying once. Returns True on success."""
         if not url:
             return False
+        if self.session is None or self.session.closed:
+            await self.start()
         for attempt in range(2):
             try:
                 async with self.session.get(url) as resp:

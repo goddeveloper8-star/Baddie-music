@@ -10,13 +10,84 @@ import base64
 import random
 import shutil
 import asyncio
+import platform
+import zipfile
+import urllib.request
 import aiohttp
 import yt_dlp
+from pathlib import Path
 
 from py_yt import Playlist, VideosSearch
 
 from anony import config, logger
 from anony.helpers import Track, utils
+
+
+DENO_VERSION = os.getenv("DENO_VERSION", "v2.9.8")
+DENO_DIR = Path(".deno/bin")
+
+
+def _deno_target() -> str | None:
+    machine = platform.machine().lower()
+    system = platform.system().lower()
+    if system not in ("linux", "darwin"):
+        return None
+    arch = {"x86_64": "x86_64", "amd64": "x86_64",
+            "aarch64": "aarch64", "arm64": "aarch64"}.get(machine)
+    if not arch:
+        return None
+    return f"{arch}-{'apple-darwin' if system == 'darwin' else 'unknown-linux-gnu'}"
+
+
+def ensure_deno() -> bool:
+    """
+    Make sure a JS runtime exists for yt-dlp's nsig/n challenges.
+
+    Without one, YouTube returns formats with no URL and yt-dlp raises
+    "Requested format is not available". Hosting providers that ignore the
+    Dockerfile (Nixpacks / buildpacks) do not ship deno, so a local copy is
+    installed on first boot and prepended to PATH.
+    """
+    if shutil.which("deno"):
+        return True
+
+    exe = DENO_DIR / "deno"
+    if exe.exists():
+        os.chmod(exe, 0o755)
+        os.environ["PATH"] = f"{DENO_DIR.resolve()}{os.pathsep}{os.environ.get('PATH', '')}"
+        if shutil.which("deno"):
+            logger.info("Using previously installed local deno.")
+            return True
+
+    target = _deno_target()
+    if not target:
+        logger.warning(
+            "Cannot auto-install deno on %s/%s; YouTube downloads may fail.",
+            platform.system(), platform.machine(),
+        )
+        return False
+
+    url = (
+        f"https://github.com/denoland/deno/releases/download/{DENO_VERSION}"
+        f"/deno-{target}.zip"
+    )
+    try:
+        DENO_DIR.mkdir(parents=True, exist_ok=True)
+        archive = DENO_DIR / "deno.zip"
+        logger.info("Installing deno %s for YouTube challenge solving...", DENO_VERSION)
+        with urllib.request.urlopen(url, timeout=120) as resp, open(archive, "wb") as out:
+            shutil.copyfileobj(resp, out)
+        with zipfile.ZipFile(archive) as zf:
+            zf.extract("deno", DENO_DIR)
+        archive.unlink(missing_ok=True)
+        os.chmod(exe, 0o755)
+        os.environ["PATH"] = f"{DENO_DIR.resolve()}{os.pathsep}{os.environ.get('PATH', '')}"
+        ok = shutil.which("deno") is not None
+        logger.info("Deno installed at %s (%s).", exe, "ok" if ok else "failed")
+        return ok
+    except Exception as ex:
+        logger.warning("Automatic deno install failed: %s", ex)
+        return False
 
 
 class DummyLogger:
@@ -57,7 +128,7 @@ class YouTube:
     # Cookies
     # ------------------------------------------------------------------ #
     def _has_deno(self) -> bool:
-        return shutil.which("deno") is not None
+        return ensure_deno()
 
     def _valid_cookie_file(self, path: str) -> bool:
         try:
@@ -396,8 +467,8 @@ class YouTube:
             base_opts["remote_components"] = ["ejs:github"]
         else:
             logger.warning(
-                "Deno not found in PATH; YouTube nsig/n challenges cannot be "
-                "solved and formats may be missing. Install deno at runtime."
+                "No JS runtime (deno) available; YouTube nsig/n challenges "
+                "cannot be solved and formats may be missing."
             )
 
         if video:
@@ -419,48 +490,66 @@ class YouTube:
 
         # One player_client per attempt, in this order.
         clients = ["tv", "web_safari", "mweb", "web_embedded"]
-        attempts = [
-            {
-                **base_opts,
-                **extra,
-                "format": fmt,
-                "extractor_args": {"youtube": {"player_client": [client]}},
-            }
-            for client in clients
-        ]
 
-        for index, opts in enumerate(attempts, start=1):
-            client = clients[index - 1]
-            try:
-                path = await asyncio.to_thread(self._run_download, url, opts)
-                if path:
-                    logger.info(
-                        "Downloaded %s via player_client=%s -> %s",
-                        video_id, client, path,
+        async def _attempt_all(round_no: int) -> str | None:
+            for index, client in enumerate(clients, start=1):
+                opts = {
+                    **base_opts,
+                    **extra,
+                    "format": fmt,
+                    "extractor_args": {"youtube": {"player_client": [client]}},
+                }
+                try:
+                    path = await asyncio.to_thread(self._run_download, url, opts)
+                    if path:
+                        logger.info(
+                            "Downloaded %s via player_client=%s -> %s",
+                            video_id, client, path,
+                        )
+                        return path
+                    logger.warning(
+                        "Download attempt %s/%s (round %s) for %s "
+                        "(player_client=%s) produced no file.",
+                        index, len(clients), round_no, video_id, client,
                     )
-                    return path
-                logger.warning(
-                    "Download attempt %s/%s for %s (player_client=%s) "
-                    "produced no file.",
-                    index, len(attempts), video_id, client,
-                )
-            except yt_dlp.utils.DownloadError as ex:
-                logger.warning(
-                    "Download attempt %s/%s for %s (player_client=%s) failed: %s",
-                    index, len(attempts), video_id, client,
-                    str(ex).strip().replace("\n", " | ")[:500],
-                )
+                except yt_dlp.utils.DownloadError as ex:
+                    logger.warning(
+                        "Download attempt %s/%s (round %s) for %s "
+                        "(player_client=%s) failed: %s",
+                        index, len(clients), round_no, video_id, client,
+                        str(ex).strip().replace("\n", " | ")[:500],
+                    )
+                except Exception as ex:
+                    logger.warning(
+                        "Download attempt %s/%s (round %s) for %s "
+                        "(player_client=%s) error: %s: %s",
+                        index, len(clients), round_no, video_id, client,
+                        type(ex).__name__,
+                        str(ex).strip().replace("\n", " | ")[:500],
+                    )
+                self._cleanup(video_id)
+            return None
+
+        path = await _attempt_all(1)
+        if path:
+            return path
+
+        # Cookies may simply be stale. Refresh them once and try again.
+        if config.COOKIES_URL:
+            logger.info("Refreshing cookies and retrying %s once...", video_id)
+            try:
+                await self.save_cookies(config.COOKIES_URL)
+                fresh = self.get_cookies()
+                if fresh:
+                    base_opts["cookiefile"] = fresh
             except Exception as ex:
-                logger.warning(
-                    "Download attempt %s/%s for %s (player_client=%s) error: "
-                    "%s: %s",
-                    index, len(attempts), video_id, client,
-                    type(ex).__name__, str(ex).strip().replace("\n", " | ")[:500],
-                )
-            self._cleanup(video_id)
+                logger.warning("Cookie refresh failed: %s", ex)
+            path = await _attempt_all(2)
+            if path:
+                return path
 
         logger.error(
-            "All %s download attempts failed for %s (tried player_client=%s).",
-            len(attempts), video_id, ", ".join(clients),
+            "All download attempts failed for %s (tried player_client=%s).",
+            video_id, ", ".join(clients),
         )
         return None
