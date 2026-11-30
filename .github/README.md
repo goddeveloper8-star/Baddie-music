@@ -160,6 +160,29 @@ Contributions are welcome!
 
 <hr>
 
+<h2>🛠️ Troubleshooting</h2>
+
+<h3>❌ "Download failed" / bot plays nothing</h3>
+
+YouTube blocks most datacenter IPs (Heroku, Render, Railway, VPS) with
+<i>"Sign in to confirm you're not a bot"</i>. Fix it by adding cookies — any one of:
+
+- <code>COOKIES_URL</code> — direct link(s) to a Netscape <code>cookies.txt</code> (batbin.me, pastebin raw, gist raw). Space separated for multiple.
+- <code>COOKIES_FILE</code> — path to a local cookies file, e.g. <code>anony/cookies/cookies.txt</code>.
+- <code>COOKIES_CONTENT</code> — raw cookie text or its base64 (best for Heroku/Render).
+
+Cookies are git-ignored and never pushed to GitHub. Also make sure <code>ffmpeg</code> is installed.
+
+<h3>🖼️ Thumbnails / start image not showing</h3>
+
+The bot ships local images in <code>assets/</code> and falls back to text if an
+image host (catbox.moe, te.legra.ph) is blocked. You can override them with
+<code>START_IMG</code>, <code>PING_IMG</code> and <code>DEFAULT_THUMB</code>.
+
+<hr>
+
+<hr>
+
 <h2>🗒️ License</h2>
 
 This project is licensed under the <b>MIT License</b> — see <a href="https://github.com/AnonymousX1025/AnonXMusic/blob/master/LICENSE">LICENSE</a> for details.

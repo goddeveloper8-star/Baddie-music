@@ -3,6 +3,8 @@
 # This file is part of AnonXMusic
 
 
+from pathlib import Path
+
 from ntgcalls import (ConnectionNotFound, TelegramServerError,
                       RTMPStreamingUnsupported, ConnectionError,
                       TransportParseException)
@@ -58,11 +60,19 @@ class TgCall(PyTgCalls):
     ) -> None:
         client = await db.get_assistant(chat_id)
         _lang = await lang.get_lang(chat_id)
-        _thumb = (
-            await thumb.generate(media)
-            if isinstance(media, Track)
-            else config.DEFAULT_THUMB
-        ) if config.THUMB_GEN else None
+        _thumb = None
+        if config.THUMB_GEN:
+            try:
+                _thumb = (
+                    await thumb.generate(media)
+                    if isinstance(media, Track)
+                    else config.DEFAULT_THUMB
+                )
+            except Exception as ex:
+                logger.warning("Thumbnail unavailable, sending text only: %s", ex)
+                _thumb = None
+            if _thumb and not str(_thumb).startswith("http") and not Path(_thumb).exists():
+                _thumb = None
 
         if not media.file_path:
             await message.edit_text(_lang["error_no_file"].format(config.SUPPORT_CHAT))
@@ -109,12 +119,20 @@ class TgCall(PyTgCalls):
                         await message.edit_text(text, reply_markup=keyboard)
                 except (ChatSendMediaForbidden, ChatSendPhotosForbidden, MessageIdInvalid):
                     if _thumb:
-                        sent = await app.send_photo(
-                            chat_id=chat_id,
-                            photo=_thumb,
-                            caption=text,
-                            reply_markup=keyboard,
-                        )
+                        try:
+                            sent = await app.send_photo(
+                                chat_id=chat_id,
+                                photo=_thumb,
+                                caption=text,
+                                reply_markup=keyboard,
+                            )
+                        except Exception as ex:
+                            logger.warning("send_photo failed, falling back to text: %s", ex)
+                            sent = await app.send_message(
+                                chat_id=chat_id,
+                                text=text,
+                                reply_markup=keyboard,
+                            )
                     else:
                         sent = await app.send_message(
                             chat_id=chat_id,
@@ -122,6 +140,18 @@ class TgCall(PyTgCalls):
                             reply_markup=keyboard,
                         )
                     media.message_id = sent.id
+                except Exception as ex:
+                    # Never let a broken thumbnail stop the stream from starting.
+                    logger.warning("Could not send player card, using text: %s", ex)
+                    try:
+                        sent = await app.send_message(
+                            chat_id=chat_id,
+                            text=text,
+                            reply_markup=keyboard,
+                        )
+                        media.message_id = sent.id
+                    except Exception:
+                        pass
         except FileNotFoundError:
             await message.edit_text(_lang["error_no_file"].format(config.SUPPORT_CHAT))
             await self.play_next(chat_id)

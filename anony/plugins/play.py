@@ -3,7 +3,6 @@
 # This file is part of AnonXMusic
 
 
-from pathlib import Path
 
 from pyrogram import filters, types
 
@@ -116,12 +115,19 @@ async def play_hndlr(
             return
 
     if not file.file_path:
-        fname = f"downloads/{file.id}.{'mp4' if video else 'webm'}"
-        if Path(fname).exists():
-            file.file_path = fname
-        else:
-            await sent.edit_text(m.lang["play_downloading"])
-            file.file_path = await yt.download(file.id, video=video)
+        await sent.edit_text(m.lang["play_downloading"])
+        file.file_path = await yt.download(file.id, video=video)
+        if not file.file_path:
+            hint = ""
+            if not yt.get_cookies():
+                hint = (
+                    "\n\n<b>Tip:</b> YouTube is blocking downloads from this "
+                    "server. Add a cookies file (<code>COOKIES_URL</code> / "
+                    "<code>COOKIES_FILE</code>) to fix it."
+                )
+            return await sent.edit_text(
+                m.lang["error_no_file"].format(config.SUPPORT_CHAT) + hint
+            )
 
     await anon.play_media(chat_id=m.chat.id, message=sent, media=file)
     if not tracks:

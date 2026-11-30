@@ -5,15 +5,17 @@
 
 import os
 import re
-import yt_dlp
+import glob
+import base64
 import random
+import shutil
 import asyncio
 import aiohttp
-from pathlib import Path
+import yt_dlp
 
 from py_yt import Playlist, VideosSearch
 
-from anony import logger
+from anony import config, logger
 from anony.helpers import Track, utils
 
 
@@ -26,6 +28,7 @@ class DummyLogger:
 
     def error(self, msg):
         pass
+
 
 class YouTube:
     def __init__(self):
@@ -45,124 +48,383 @@ class YouTube:
             r"|playlist\?list=PL[A-Za-z0-9_-]+|[A-Za-z0-9_-]{11}))\S*"
         )
 
-    def get_cookies(self):
+    # ------------------------------------------------------------------ #
+    # Cookies
+    # ------------------------------------------------------------------ #
+    def _has_deno(self) -> bool:
+        return shutil.which("deno") is not None
+
+    def _valid_cookie_file(self, path: str) -> bool:
+        try:
+            if not os.path.isfile(path) or os.path.getsize(path) < 50:
+                return False
+            with open(path, "r", encoding="utf-8", errors="ignore") as file:
+                head = file.read(8192)
+            return (
+                "netscape" in head.lower()
+                or ".youtube.com\t" in head
+                or "youtube.com\t" in head
+            )
+        except OSError:
+            return False
+
+    def _write_cookie_content(self) -> None:
+        """Support COOKIES_CONTENT (raw Netscape text or base64)."""
+        raw = config.COOKIES_CONTENT
+        if not raw:
+            return
+        path = os.path.join(self.cookie_dir, "env_cookies.txt")
+        if os.path.exists(path) and self._valid_cookie_file(path):
+            return
+        try:
+            data = raw
+            if "youtube.com" not in data:
+                try:
+                    data = base64.b64decode(raw).decode("utf-8", "ignore")
+                except Exception:
+                    pass
+            if "youtube.com" not in data:
+                logger.warning("COOKIES_CONTENT does not look like a cookies file.")
+                return
+            os.makedirs(self.cookie_dir, exist_ok=True)
+            with open(path, "w", encoding="utf-8") as file:
+                file.write(data)
+            logger.info("Cookies loaded from COOKIES_CONTENT.")
+        except Exception as ex:
+            logger.warning("Failed to load COOKIES_CONTENT: %s", ex)
+
+    def get_cookies(self) -> str | None:
         if not self.checked:
-            for file in os.listdir(self.cookie_dir):
-                if file.endswith(".txt"):
-                    self.cookies.append(f"{self.cookie_dir}/{file}")
+            os.makedirs(self.cookie_dir, exist_ok=True)
+            self._write_cookie_content()
+
+            if config.COOKIES_FILE and self._valid_cookie_file(config.COOKIES_FILE):
+                self.cookies.append(config.COOKIES_FILE)
+            elif config.COOKIES_FILE:
+                logger.warning("COOKIES_FILE is set but invalid/missing: %s", config.COOKIES_FILE)
+
+            for file in sorted(os.listdir(self.cookie_dir)):
+                if not file.endswith(".txt"):
+                    continue
+                path = os.path.join(self.cookie_dir, file)
+                if path not in self.cookies and self._valid_cookie_file(path):
+                    self.cookies.append(path)
             self.checked = True
+
         if not self.cookies:
             if not self.warned:
                 self.warned = True
-                logger.warning("Cookies are missing; downloads might fail.")
+                logger.warning(
+                    "Cookies are missing; YouTube downloads might fail. "
+                    "Set COOKIES_URL, COOKIES_FILE or COOKIES_CONTENT."
+                )
             return None
         return random.choice(self.cookies)
 
     async def save_cookies(self, urls: list[str]) -> None:
+        """Download cookies from any direct link (batbin, pastebin raw, gist...)."""
+        if not urls:
+            return
+        os.makedirs(self.cookie_dir, exist_ok=True)
         logger.info("Saving cookies from urls...")
-        async with aiohttp.ClientSession() as session:
+        timeout = aiohttp.ClientTimeout(total=45)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
             for url in urls:
-                name = url.split("/")[-1]
-                link = "https://batbin.me/raw/" + name
-                async with session.get(link) as resp:
-                    resp.raise_for_status()
-                    with open(f"{self.cookie_dir}/{name}.txt", "wb") as fw:
-                        fw.write(await resp.read())
-        logger.info(f"Cookies saved in {self.cookie_dir}.")
+                try:
+                    link = url
+                    if "batbin.me" in url and "/raw/" not in url:
+                        name = url.rstrip("/").split("/")[-1]
+                        link = f"https://batbin.me/raw/{name}"
+                    async with session.get(link, allow_redirects=True) as resp:
+                        resp.raise_for_status()
+                        data = await resp.read()
 
+                    text = data.decode("utf-8", "ignore")
+                    if "youtube.com" not in text:
+                        logger.warning("Cookies from %s look invalid; skipping.", url)
+                        continue
+
+                    name = re.sub(
+                        r"[^A-Za-z0-9_.-]",
+                        "_",
+                        url.rstrip("/").split("/")[-1] or "cookies",
+                    )
+                    if not name.endswith(".txt"):
+                        name += ".txt"
+                    path = os.path.join(self.cookie_dir, name)
+                    with open(path, "wb") as file:
+                        file.write(data)
+
+                    self.cookies = [c for c in self.cookies if c != path]
+                    self.cookies.append(path)
+                    self.checked = True
+                    logger.info("Cookies saved: %s", path)
+                except Exception as ex:
+                    logger.warning("Failed to fetch cookies from %s: %s", url, ex)
+        if self.cookies:
+            logger.info("Cookies ready (%s file(s)).", len(self.cookies))
+        else:
+            logger.warning("No valid cookies could be saved; downloads may fail.")
+
+    # ------------------------------------------------------------------ #
+    # URL helpers
+    # ------------------------------------------------------------------ #
     def valid(self, url: str) -> bool:
         return bool(re.match(self.regex, url))
 
     def invalid(self, url: str) -> bool:
         return bool(re.match(self.iregex, url))
 
+    # ------------------------------------------------------------------ #
+    # Search
+    # ------------------------------------------------------------------ #
+    @staticmethod
+    def _thumb_from(data: dict) -> str | None:
+        thumbs = data.get("thumbnails") or []
+        if thumbs:
+            url = thumbs[-1].get("url")
+            if url:
+                return url.split("?")[0]
+        vid = data.get("id")
+        return f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg" if vid else None
+
+    async def _search_ytdlp(self, query: str) -> dict | None:
+        """Fallback search using yt-dlp when py-yt fails."""
+        opts = {
+            "quiet": True,
+            "no_warnings": True,
+            "skip_download": True,
+            "noplaylist": True,
+            "extract_flat": True,
+            "default_search": "ytsearch1",
+            "nocheckcertificate": True,
+            "logger": DummyLogger(),
+        }
+        cookie = self.get_cookies()
+        if cookie:
+            opts["cookiefile"] = cookie
+
+        def _run():
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(f"ytsearch1:{query}", download=False)
+                entries = (info or {}).get("entries") or []
+                return entries[0] if entries else None
+
+        try:
+            return await asyncio.to_thread(_run)
+        except Exception as ex:
+            logger.warning("yt-dlp search failed: %s", ex)
+            return None
+
     async def search(self, query: str, m_id: int, video: bool = False) -> Track | None:
+        data = None
         try:
             _search = VideosSearch(query, limit=1, with_live=False)
             results = await _search.next()
-        except Exception:
+            if results and results.get("result"):
+                data = results["result"][0]
+        except Exception as ex:
+            logger.warning("py-yt search failed: %s", ex)
+
+        if not data:
+            data = await self._search_ytdlp(query)
+        if not data:
             return None
-        if results and results["result"]:
-            data = results["result"][0]
-            return Track(
-                id=data.get("id"),
-                channel_name=data.get("channel", {}).get("name"),
-                duration=data.get("duration"),
-                duration_sec=utils.to_seconds(data.get("duration")),
-                message_id=m_id,
-                title=data.get("title")[:25],
-                thumbnail=data.get("thumbnails", [{}])[-1].get("url").split("?")[0],
-                url=data.get("link"),
-                view_count=data.get("viewCount", {}).get("short"),
-                video=video,
-            )
-        return None
+
+        vid = data.get("id")
+        if not vid:
+            return None
+        duration = data.get("duration") or "0:00"
+        channel = data.get("channel") or {}
+        channel_name = (
+            channel.get("name") if isinstance(channel, dict) else channel
+        ) or data.get("uploader") or "Unknown"
+
+        return Track(
+            id=vid,
+            channel_name=channel_name,
+            duration=duration,
+            duration_sec=utils.to_seconds(duration),
+            message_id=m_id,
+            title=(data.get("title") or "Unknown")[:25],
+            thumbnail=self._thumb_from(data),
+            url=data.get("link") or data.get("webpage_url") or self.base + vid,
+            view_count=(data.get("viewCount") or {}).get("short")
+            if isinstance(data.get("viewCount"), dict)
+            else data.get("view_count"),
+            video=video,
+        )
 
     async def playlist(self, limit: int, user: str, url: str, video: bool) -> list[Track | None]:
         tracks = []
         try:
             plist = await Playlist.get(url)
-            for data in plist["videos"][:limit]:
+            for data in (plist.get("videos") or [])[:limit]:
+                vid = data.get("id")
+                if not vid:
+                    continue
+                duration = data.get("duration") or "0:00"
+                channel = data.get("channel") or {}
                 track = Track(
-                    id=data.get("id"),
-                    channel_name=data.get("channel", {}).get("name", ""),
-                    duration=data.get("duration"),
-                    duration_sec=utils.to_seconds(data.get("duration")),
-                    title=data.get("title")[:25],
-                    thumbnail=data.get("thumbnails")[-1].get("url").split("?")[0],
-                    url=data.get("link").split("&list=")[0],
+                    id=vid,
+                    channel_name=(
+                        channel.get("name") if isinstance(channel, dict) else channel
+                    ) or "Unknown",
+                    duration=duration,
+                    duration_sec=utils.to_seconds(duration),
+                    title=(data.get("title") or "Unknown")[:25],
+                    thumbnail=self._thumb_from(data),
+                    url=(data.get("link") or self.base + vid).split("&list=")[0],
                     user=user,
                     view_count="",
                     video=video,
                 )
                 tracks.append(track)
-        except Exception:
-            pass
+        except Exception as ex:
+            logger.warning("Playlist fetch failed: %s", ex)
         return tracks
 
+    # ------------------------------------------------------------------ #
+    # Download
+    # ------------------------------------------------------------------ #
+    def _find_downloaded(self, video_id: str, video: bool = False) -> str | None:
+        if not video_id:
+            return None
+
+        if video:
+            exts = ["mp4", "mkv"]
+            patterns = [f"downloads/{video_id}_v.*"]
+        else:
+            exts = ["webm", "m4a", "opus", "mp3", "ogg"]
+            patterns = [f"downloads/{video_id}.*"]
+
+        for ext in exts:
+            path = f"downloads/{video_id}{'_v' if video else ''}.{ext}"
+            if os.path.exists(path) and os.path.getsize(path) > 0:
+                return path
+
+        matches = []
+        for pattern in patterns:
+            matches.extend(glob.glob(pattern))
+        matches.sort(key=os.path.getmtime, reverse=True)
+        for match in matches:
+            if match.endswith((".part", ".ytdl", ".temp")):
+                continue
+            if "_v." not in match and video:
+                continue
+            if os.path.getsize(match) > 0:
+                return match
+        return None
+
+    @staticmethod
+    def _cleanup(video_id: str) -> None:
+        for match in glob.glob(f"downloads/{video_id}*.*"):
+            if match.endswith((".part", ".ytdl", ".temp")):
+                try:
+                    os.remove(match)
+                except OSError:
+                    pass
+
+    def _run_download(self, url: str, opts: dict) -> str | None:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=True)
+            if not info:
+                return None
+            if info.get("entries"):
+                info = next((e for e in info["entries"] if e), None)
+            if not info:
+                return None
+
+            for download in info.get("requested_downloads") or []:
+                path = download.get("filepath")
+                if path and os.path.exists(path) and os.path.getsize(path) > 0:
+                    return path
+
+            try:
+                path = ydl.prepare_filename(info)
+            except Exception:
+                path = None
+            if path and os.path.exists(path) and os.path.getsize(path) > 0:
+                return path
+
+            return self._find_downloaded(
+                info.get("id") or "",
+                video=info.get("vcodec") not in (None, "none"),
+            )
+
     async def download(self, video_id: str, video: bool = False) -> str | None:
+        if not video_id:
+            return None
+        os.makedirs("downloads", exist_ok=True)
+
+        existing = self._find_downloaded(video_id, video=video)
+        if existing:
+            return existing
+
         url = self.base + video_id
-        ext = "mp4" if video else "webm"
-        filename = f"downloads/{video_id}.{ext}"
-
-        if Path(filename).exists():
-            return filename
-
         cookie = self.get_cookies()
+
         base_opts = {
-            "outtmpl": "downloads/%(id)s.%(ext)s",
+            "outtmpl": "downloads/%(id)s_v.%(ext)s" if video else "downloads/%(id)s.%(ext)s",
             "quiet": True,
+            "no_warnings": True,
             "noplaylist": True,
             "geo_bypass": True,
-            "no_warnings": True,
             "overwrites": False,
             "logger": DummyLogger(),
             "nocheckcertificate": True,
-            "cookiefile": cookie,
-            "remote_components": ["ejs:github"],
+            "retries": 3,
+            "fragment_retries": 5,
+            "extractor_retries": 2,
+            "socket_timeout": 30,
+            "concurrent_fragment_downloads": 4,
+            "noprogress": True,
         }
+        if cookie:
+            base_opts["cookiefile"] = cookie
+        if self._has_deno():
+            # Required by yt-dlp for YouTube's JS challenges (nsig / PO tokens).
+            base_opts["remote_components"] = ["ejs:github"]
 
         if video:
-            ydl_opts = {
-                **base_opts,
-                "format": "(bestvideo[height<=?720][width<=?1280][ext=mp4])+(bestaudio)",
-                "merge_output_format": "mp4",
-            }
+            formats = [
+                "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/"
+                "bestvideo[height<=720]+bestaudio/best[height<=720]/best",
+            ]
+            extra = {"merge_output_format": "mp4"}
         else:
-            ydl_opts = {
-                **base_opts,
-                "format": "bestaudio[ext=webm][acodec=opus]",
-            }
+            formats = [
+                "bestaudio[acodec=opus]/bestaudio[ext=m4a]/bestaudio/best",
+                "bestaudio/best",
+                "best",
+            ]
+            extra = {}
 
-        def _download():
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                try:
-                    ydl.download([url])
-                except (yt_dlp.utils.DownloadError, yt_dlp.utils.ExtractorError):
-                    return None
-                except Exception as ex:
-                    logger.warning("Download failed: %s", ex)
-                    return None
-            return filename
+        attempts = [{**base_opts, **extra, "format": fmt} for fmt in formats]
 
-        return await asyncio.to_thread(_download)
+        # If cookies are broken, one last attempt without them is better than nothing.
+        if cookie:
+            no_cookie = dict(base_opts)
+            no_cookie.pop("cookiefile", None)
+            attempts.append({**no_cookie, **extra, "format": formats[0]})
+
+        for index, opts in enumerate(attempts, start=1):
+            try:
+                path = await asyncio.to_thread(self._run_download, url, opts)
+                if path:
+                    logger.info("Downloaded %s -> %s", video_id, path)
+                    return path
+                logger.warning(
+                    "Download attempt %s/%s for %s produced no file.",
+                    index, len(attempts), video_id,
+                )
+            except yt_dlp.utils.DownloadError as ex:
+                logger.warning(
+                    "Download attempt %s/%s for %s failed: %s",
+                    index, len(attempts), video_id, str(ex).splitlines()[0][:300],
+                )
+            except Exception as ex:
+                logger.warning("Download error for %s: %s", video_id, ex)
+            self._cleanup(video_id)
+
+        return None
