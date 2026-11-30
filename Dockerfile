@@ -6,7 +6,7 @@ RUN apt-get update -y \
     && apt-get install -y --no-install-recommends ffmpeg curl unzip \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/* \
-    && curl -fsSL https://deno.land/install.sh | sh
+    && curl -fsSL https://deno.land/install.sh | sh -s -- -y
 
 
 ENV DENO_INSTALL="/root/.deno"
@@ -17,7 +17,8 @@ ENV PATH="/root/.local/bin:${PATH}"
 
 COPY pyproject.toml uv.lock ./
 
-RUN uv sync --frozen
+RUN uv sync --frozen \
+    && uv pip install --python .venv/bin/python -U "yt-dlp[default]"
 
 COPY . .
 

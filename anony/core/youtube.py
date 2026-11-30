@@ -37,6 +37,11 @@ class YouTube:
         self.checked = False
         self.cookie_dir = "anony/cookies"
         self.warned = False
+        logger.info(
+            "yt-dlp %s | JS runtime: deno %s",
+            yt_dlp.version.__version__,
+            "found" if shutil.which("deno") else "MISSING (downloads may fail)",
+        )
         self.regex = re.compile(
             r"(https?://)?(www\.|m\.|music\.)?"
             r"(youtube\.com/(watch\?v=|shorts/|playlist\?list=)|youtu\.be/)"
@@ -380,51 +385,82 @@ class YouTube:
             "concurrent_fragment_downloads": 4,
             "noprogress": True,
         }
+        # Same cookiefile is reused for every attempt (never dropped).
         if cookie:
             base_opts["cookiefile"] = cookie
+
+        # yt-dlp needs a JS runtime (deno/node/bun/quickjs) to solve YouTube's
+        # nsig / n challenges. Without it formats come back URL-less and yt-dlp
+        # raises "Requested format is not available".
         if self._has_deno():
-            # Required by yt-dlp for YouTube's JS challenges (nsig / PO tokens).
             base_opts["remote_components"] = ["ejs:github"]
+        else:
+            logger.warning(
+                "Deno not found in PATH; YouTube nsig/n challenges cannot be "
+                "solved and formats may be missing. Install deno at runtime."
+            )
 
         if video:
-            formats = [
+            # Format fallbacks, always ending with plain "best".
+            fmt = (
                 "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/"
-                "bestvideo[height<=720]+bestaudio/best[height<=720]/best",
-            ]
+                "bestvideo[height<=720]+bestaudio/"
+                "bestvideo+bestaudio/best[height<=720]/best"
+            )
             extra = {"merge_output_format": "mp4"}
         else:
-            formats = [
-                "bestaudio[acodec=opus]/bestaudio[ext=m4a]/bestaudio/best",
-                "bestaudio/best",
-                "best",
-            ]
+            # Some accounts get only muxed (progressive) formats; prefer the
+            # smallest muxed stream over a full 1080p file, still ending in "best".
+            fmt = (
+                "bestaudio[acodec=opus]/bestaudio[ext=m4a]/"
+                "bestaudio/best[height<=360]/best"
+            )
             extra = {}
 
-        attempts = [{**base_opts, **extra, "format": fmt} for fmt in formats]
-
-        # If cookies are broken, one last attempt without them is better than nothing.
-        if cookie:
-            no_cookie = dict(base_opts)
-            no_cookie.pop("cookiefile", None)
-            attempts.append({**no_cookie, **extra, "format": formats[0]})
+        # One player_client per attempt, in this order.
+        clients = ["tv", "web_safari", "mweb", "web_embedded"]
+        attempts = [
+            {
+                **base_opts,
+                **extra,
+                "format": fmt,
+                "extractor_args": {"youtube": {"player_client": [client]}},
+            }
+            for client in clients
+        ]
 
         for index, opts in enumerate(attempts, start=1):
+            client = clients[index - 1]
             try:
                 path = await asyncio.to_thread(self._run_download, url, opts)
                 if path:
-                    logger.info("Downloaded %s -> %s", video_id, path)
+                    logger.info(
+                        "Downloaded %s via player_client=%s -> %s",
+                        video_id, client, path,
+                    )
                     return path
                 logger.warning(
-                    "Download attempt %s/%s for %s produced no file.",
-                    index, len(attempts), video_id,
+                    "Download attempt %s/%s for %s (player_client=%s) "
+                    "produced no file.",
+                    index, len(attempts), video_id, client,
                 )
             except yt_dlp.utils.DownloadError as ex:
                 logger.warning(
-                    "Download attempt %s/%s for %s failed: %s",
-                    index, len(attempts), video_id, str(ex).splitlines()[0][:300],
+                    "Download attempt %s/%s for %s (player_client=%s) failed: %s",
+                    index, len(attempts), video_id, client,
+                    str(ex).strip().replace("\n", " | ")[:500],
                 )
             except Exception as ex:
-                logger.warning("Download error for %s: %s", video_id, ex)
+                logger.warning(
+                    "Download attempt %s/%s for %s (player_client=%s) error: "
+                    "%s: %s",
+                    index, len(attempts), video_id, client,
+                    type(ex).__name__, str(ex).strip().replace("\n", " | ")[:500],
+                )
             self._cleanup(video_id)
 
+        logger.error(
+            "All %s download attempts failed for %s (tried player_client=%s).",
+            len(attempts), video_id, ", ".join(clients),
+        )
         return None
